@@ -19,6 +19,9 @@ const SHOW_REASONING = false; // Set to true to show reasoning with <think> tags
 
 // 🔥 THINKING MODE - now PER-MODEL instead of global (see THINKING_MODELS below).
 // Only models in that set get chat_template_kwargs attached; everything else is sent as a plain request.
+// NOTE: DeepSeek Flash/Pro thinking mode removed - it adds a long silent reasoning phase before
+// any content appears, which Chub seems to time out/bail on more aggressively than Janitor does.
+// Disabling it trades away visible reasoning for much faster, more reliable responses on Chub.
 
 // Model mapping (adjust based on available NIM models)
 const MODEL_MAPPING = {
@@ -34,22 +37,22 @@ const MODEL_MAPPING = {
 };
 
 // Models (by their actual NIM model ID) that require chat_template_kwargs thinking flags.
-// Add/remove entries here as you test which models need it - no more flipping a global switch.
-const THINKING_MODELS = new Set([
-  'deepseek-ai/deepseek-v4-pro-0813',
-  'deepseek-ai/deepseek-v4-flash-0731'
-]);
+// Left empty - DeepSeek Flash/Pro thinking mode disabled for Chub reliability (see note above).
+// Add a model ID back here if you want to re-enable thinking mode for it.
+const THINKING_MODELS = new Set([]);
 
 // Per-model max_tokens fallback (used only when Chub doesn't send its own max_tokens).
 // Anything not listed here falls back to DEFAULT_MAX_TOKENS.
 const DEFAULT_MAX_TOKENS = 128000;
 const MODEL_MAX_TOKENS = {
-  'z-ai/glm-5.2': 64000
+  'z-ai/glm-5.2': 64000,
+  'deepseek-ai/deepseek-v4-flash-0731': 16000, // lower ceiling = faster, more reliable completion on Chub
+  'deepseek-ai/deepseek-v4-pro-0813': 16000
 };
 
 // Simple retry helper for 429s - waits and retries instead of failing immediately.
-// Also logs the actual rate-limit headers NIM sends back so we know the real reset window
-// instead of guessing based on community reports.
+// Also logs the actual rate-limit headers NIM sends back (NIM doesn't expose useful ones,
+// but kept here in case that changes).
 async function postWithRetry(url, data, config, maxRetries = 3) {
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
@@ -161,7 +164,7 @@ app.post('/v1/chat/completions', async (req, res) => {
         'Content-Type': 'application/json'
       },
       responseType: stream ? 'stream' : 'json',
-      timeout: 600000 // 600s (10min) - DeepSeek V4 Pro / MiniMax M3 in thinking/heavy mode can take a while to fully respond
+      timeout: 600000 // 600s (10min) - large models can take a while to fully respond
     });
     
     if (stream) {
