@@ -48,18 +48,30 @@ const MODEL_MAX_TOKENS = {
 };
 
 // Simple retry helper for 429s - waits and retries instead of failing immediately.
-// NIM's free tier rate limits reset quickly for short bursts, so a couple retries often succeeds.
+// Also logs the actual rate-limit headers NIM sends back so we know the real reset window
+// instead of guessing based on community reports.
 async function postWithRetry(url, data, config, maxRetries = 3) {
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
       return await axios.post(url, data, config);
     } catch (err) {
       const status = err.response?.status;
-      if (status === 429 && attempt < maxRetries) {
-        const waitMs = 2000 * (attempt + 1); // 2s, 4s, 6s backoff
-        console.log(`[RETRY] Got 429, retrying in ${waitMs}ms (attempt ${attempt + 1}/${maxRetries})`);
-        await new Promise(resolve => setTimeout(resolve, waitMs));
-        continue;
+      if (status === 429) {
+        const headers = err.response?.headers || {};
+        console.log('[429 HEADERS]', {
+          'retry-after': headers['retry-after'],
+          'x-ratelimit-limit': headers['x-ratelimit-limit'],
+          'x-ratelimit-remaining': headers['x-ratelimit-remaining'],
+          'x-ratelimit-reset': headers['x-ratelimit-reset'],
+          'all-headers': headers
+        });
+
+        if (attempt < maxRetries) {
+          const waitMs = 2000 * (attempt + 1); // 2s, 4s, 6s backoff
+          console.log(`[RETRY] Got 429, retrying in ${waitMs}ms (attempt ${attempt + 1}/${maxRetries})`);
+          await new Promise(resolve => setTimeout(resolve, waitMs));
+          continue;
+        }
       }
       throw err;
     }
