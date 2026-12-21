@@ -26,15 +26,11 @@ const SHOW_REASONING = false;
 
 // Model mapping (adjust based on available NIM models)
 const MODEL_MAPPING = {
-  'gpt-3.5-turbo': 'nvidia/llama-3.1-nemotron-ultra-253b-v1',
-  'gpt-4': 'qwen/qwen3-coder-480b-a35b-instruct',
-  'gpt-oss-120b': 'openai/gpt-oss-120b',
-  'kimi-k3': 'moonshotai/kimi-k3',
-  'deepseek-v4-flash': 'deepseek-ai/deepseek-v4.1-flash',
-  'deepseek-v4-pro': 'deepseek-ai/deepseek-v4-pro-0813',
-  'minimax-m3': 'minimaxai/minimax-m3',
-  'step-3.7-flash': 'stepfun-ai/step-3.7-flash',
-  'glm-5.3': 'z-ai/glm-5.3',
+  'nemotron-3-ultra-550b-a55b': 'nvidia/nemotron-3-ultra-550b-a55b',
+  'nemotron-3.5-super-vl-120b-a12b': 'nvidia/nemotron-3.5-super-vl-120b-a12b',
+  'kimi-k3.1-pro': 'moonshotai/kimi-k3.1-pro',
+  'minimax-m3.1-flash': 'minimaxai/minimax-m3.1-flash',
+  'step-5-preview': 'stepfun-ai/step-5-preview',
   'glm-5.3-flash': 'z-ai/glm-5.3-flash'
 };
 
@@ -49,7 +45,6 @@ const THINKING_MODELS = new Set([]);
 
 const DEFAULT_MAX_TOKENS = 64000;
 const MODEL_MAX_TOKENS = {
-  'deepseek-ai/deepseek-v4.1-flash': 32000
 };
 
 // Simple retry helper for 429s on NIM requests.
