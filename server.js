@@ -321,3 +321,15 @@ app.listen(PORT, () => {
   console.log(`Health check: http://localhost:${PORT}/health`);
   console.log(`Groq fallback: ${GROQ_API_KEY ? `enabled (${GROQ_FALLBACK_MODEL})` : 'disabled (set GROQ_API_KEY to enable)'}`);
 });
+
+
+const server = app.listen(PORT, '0.0.0.0', () => {
+  console.log(`OpenAI to NVIDIA NIM Proxy running on port ${PORT}`);
+  console.log(`Health check: http://localhost:${PORT}/health`);
+  console.log(`Groq fallback: ${GROQ_API_KEY ? `enabled (${GROQ_FALLBACK_MODEL})` : 'disabled (set GROQ_API_KEY to enable)'}`);
+});
+
+process.on('SIGTERM', () => {
+  console.log('SIGTERM received, closing server cleanly...');
+  server.close(() => process.exit(0));
+});
