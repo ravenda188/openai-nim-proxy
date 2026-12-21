@@ -1,4 +1,4 @@
-// server.js - OpenAI to NVIDIA NIM API Proxy (with direct Cloudflare models + Cloudflare fallback)
+// server.js - OpenAI to NVIDIA NIM API Proxy (with Groq failover)
 const express = require('express');
 const cors = require('cors');
 const axios = require('axios');
@@ -14,15 +14,18 @@ app.use(express.json({ limit: '128mb' }));
 const NIM_API_BASE = process.env.NIM_API_BASE || 'https://integrate.api.nvidia.com/v1';
 const NIM_API_KEY = process.env.NIM_API_KEY;
 
-// Cloudflare Workers AI configuration
-const CLOUDFLARE_ACCOUNT_ID = process.env.CLOUDFLARE_ACCOUNT_ID;
-const CLOUDFLARE_API_TOKEN = process.env.CLOUDFLARE_API_TOKEN;
-const CLOUDFLARE_API_BASE = CLOUDFLARE_ACCOUNT_ID
-  ? `https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/ai/v1`
-  : null;
+// Groq API configuration (automatic fallback on NIM 429/502/503/504/timeout)
+const GROQ_API_BASE = process.env.GROQ_API_BASE || 'https://api.groq.com/openai/v1';
+const GROQ_API_KEY = process.env.GROQ_API_KEY;
+const GROQ_FALLBACK_MODEL = process.env.GROQ_FALLBACK_MODEL || 'openai/gpt-oss-120b';
 
 // 🔥 REASONING DISPLAY TOGGLE
 const SHOW_REASONING = false;
+
+// Default max tokens (32K — change to 32 if you literally want a 32-token cap)
+const DEFAULT_MAX_TOKENS = 32000;
+const GROQ_MAX_TOKENS = 8192;
+const MODEL_MAX_TOKENS = {};
 
 // Model mapping (adjust based on available NIM models)
 const MODEL_MAPPING = {
@@ -34,42 +37,41 @@ const MODEL_MAPPING = {
   'glm-5.3-flash': 'z-ai/glm-5.3-flash'
 };
 
-// Models that go DIRECTLY to Cloudflare Workers AI - not NIM at all, no fallback logic.
-// Key = the model name you select in Chub, value = the Cloudflare model ID.
-const CLOUDFLARE_DIRECT_MODELS = {
-  'glm-4.7': '@cf/zai-org/glm-4.7-flash',
-  'kimi-k2.5': '@cf/moonshotai/kimi-k2.5'
-};
-
 const THINKING_MODELS = new Set([]);
+const RETRYABLE_STATUSES = new Set([429, 502, 503, 504]);
 
-const DEFAULT_MAX_TOKENS = 64000;
-const MODEL_MAX_TOKENS = {
-};
+function isRetryableError(err) {
+  const status = err.response?.status;
+  return (
+    RETRYABLE_STATUSES.has(status) ||
+    err.code === 'ECONNABORTED' ||
+    err.code === 'ETIMEDOUT' ||
+    err.code === 'ECONNRESET'
+  );
+}
 
-// Simple retry helper for 429s on NIM requests.
+// Retry helper for 429 / 502 / 503 / 504 / network timeouts on NIM requests
 async function postWithRetry(url, data, config, maxRetries = 3) {
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
       return await axios.post(url, data, config);
     } catch (err) {
-      const status = err.response?.status;
+      const status = err.response?.status || err.code;
       if (status === 429) {
         const headers = err.response?.headers || {};
         console.log('[429 HEADERS]', {
           'retry-after': headers['retry-after'],
           'x-ratelimit-limit': headers['x-ratelimit-limit'],
           'x-ratelimit-remaining': headers['x-ratelimit-remaining'],
-          'x-ratelimit-reset': headers['x-ratelimit-reset'],
-          'all-headers': headers
+          'x-ratelimit-reset': headers['x-ratelimit-reset']
         });
+      }
 
-        if (attempt < maxRetries) {
-          const waitMs = 2000 * (attempt + 1);
-          console.log(`[RETRY] Got 429, retrying in ${waitMs}ms (attempt ${attempt + 1}/${maxRetries})`);
-          await new Promise(resolve => setTimeout(resolve, waitMs));
-          continue;
-        }
+      if (isRetryableError(err) && attempt < maxRetries) {
+        const waitMs = 2000 * (attempt + 1);
+        console.log(`[RETRY] Got ${status}, retrying in ${waitMs}ms (attempt ${attempt + 1}/${maxRetries})`);
+        await new Promise(resolve => setTimeout(resolve, waitMs));
+        continue;
       }
       throw err;
     }
@@ -80,32 +82,27 @@ async function postWithRetry(url, data, config, maxRetries = 3) {
 app.get('/health', (req, res) => {
   res.json({
     status: 'ok',
-    service: 'OpenAI to NVIDIA NIM Proxy (with direct Cloudflare models)',
+    service: 'OpenAI to NVIDIA NIM Proxy (with Groq failover)',
     reasoning_display: SHOW_REASONING,
+    default_max_tokens: DEFAULT_MAX_TOKENS,
     thinking_models: Array.from(THINKING_MODELS),
-    cloudflare_enabled: !!(CLOUDFLARE_API_BASE && CLOUDFLARE_API_TOKEN),
-    cloudflare_direct_models: Object.keys(CLOUDFLARE_DIRECT_MODELS)
+    groq_fallback_enabled: !!GROQ_API_KEY,
+    groq_fallback_model: GROQ_API_KEY ? GROQ_FALLBACK_MODEL : null
   });
 });
 
-// List models endpoint (OpenAI compatible) - includes both NIM and Cloudflare direct models
+// List models endpoint (OpenAI compatible)
 app.get('/v1/models', (req, res) => {
   const nimModels = Object.keys(MODEL_MAPPING).map(model => ({
     id: model,
     object: 'model',
-    created: Date.now(),
+    created: Math.floor(Date.now() / 1000),
     owned_by: 'nvidia-nim-proxy'
-  }));
-  const cfModels = Object.keys(CLOUDFLARE_DIRECT_MODELS).map(model => ({
-    id: model,
-    object: 'model',
-    created: Date.now(),
-    owned_by: 'cloudflare-workers-ai'
   }));
 
   res.json({
     object: 'list',
-    data: [...nimModels, ...cfModels]
+    data: nimModels
   });
 });
 
@@ -113,41 +110,15 @@ app.get('/v1/models', (req, res) => {
 app.post('/v1/chat/completions', async (req, res) => {
   try {
     const { model, messages, temperature, max_tokens, stream } = req.body;
-    console.log(`[REQUEST] model=${model} requested_max_tokens=${max_tokens} temperature=${temperature} stream=${stream}`);
+    const safeTemp = temperature ?? 0.75;
+    const isStream = Boolean(stream);
 
-    // --- Route 1: Cloudflare direct models (glm-4.7, kimi-k2.5) ---
-    if (CLOUDFLARE_DIRECT_MODELS[model]) {
-      if (!CLOUDFLARE_API_BASE || !CLOUDFLARE_API_TOKEN) {
-        throw new Error(`Model "${model}" requires Cloudflare credentials, which are not configured.`);
-      }
+    console.log(`[REQUEST] model=${model} requested_max_tokens=${max_tokens} temperature=${safeTemp} stream=${isStream}`);
 
-      const cfModel = CLOUDFLARE_DIRECT_MODELS[model];
-      const cfRequest = {
-        model: cfModel,
-        messages: messages,
-        temperature: temperature || 0.75,
-        max_tokens: max_tokens || DEFAULT_MAX_TOKENS,
-        stream: stream || false
-      };
-
-      console.log(`[PROVIDER USED] cloudflare-direct (${cfModel})`);
-
-      const response = await axios.post(`${CLOUDFLARE_API_BASE}/chat/completions`, cfRequest, {
-        headers: {
-          'Authorization': `Bearer ${CLOUDFLARE_API_TOKEN}`,
-          'Content-Type': 'application/json'
-        },
-        responseType: stream ? 'stream' : 'json',
-        timeout: 600000
-      });
-
-      return handleProviderResponse(response, model, stream, res);
-    }
-
-    // --- Route 2: NVIDIA NIM models (everything else) ---
+    // Resolve NVIDIA NIM model
     let nimModel = MODEL_MAPPING[model];
     if (!nimModel) {
-      const modelLower = model.toLowerCase();
+      const modelLower = (model || '').toLowerCase();
       if (modelLower.includes('gpt-4') || modelLower.includes('claude-opus') || modelLower.includes('405b')) {
         nimModel = 'meta/llama-3.1-405b-instruct';
       } else if (modelLower.includes('claude') || modelLower.includes('gemini') || modelLower.includes('70b')) {
@@ -161,25 +132,54 @@ app.post('/v1/chat/completions', async (req, res) => {
 
     const nimRequest = {
       model: nimModel,
-      messages: messages,
-      temperature: temperature || 0.75,
-      max_tokens: max_tokens || MODEL_MAX_TOKENS[nimModel] || DEFAULT_MAX_TOKENS,
+      messages,
+      temperature: safeTemp,
+      max_tokens: max_tokens ?? MODEL_MAX_TOKENS[nimModel] ?? DEFAULT_MAX_TOKENS,
       chat_template_kwargs: needsThinking ? { thinking: true, enable_thinking: true } : undefined,
-      stream: stream || false
+      stream: isStream
     };
 
-    const response = await postWithRetry(`${NIM_API_BASE}/chat/completions`, nimRequest, {
-      headers: {
-        'Authorization': `Bearer ${NIM_API_KEY}`,
-        'Content-Type': 'application/json'
-      },
-      responseType: stream ? 'stream' : 'json',
-      timeout: 600000
-    });
+    try {
+      const response = await postWithRetry(`${NIM_API_BASE}/chat/completions`, nimRequest, {
+        headers: {
+          'Authorization': `Bearer ${NIM_API_KEY}`,
+          'Content-Type': 'application/json'
+        },
+        responseType: isStream ? 'stream' : 'json',
+        timeout: 600000
+      });
 
-    console.log(`[PROVIDER USED] nim (${nimModel})`);
-    return handleProviderResponse(response, model, stream, res);
+      console.log(`[PROVIDER USED] nim (${nimModel})`);
+      return handleProviderResponse(response, model, isStream, res);
+    } catch (nimError) {
+      // Automatic failover to Groq if configured and NIM failed with a retryable error
+      if (GROQ_API_KEY && isRetryableError(nimError)) {
+        const reason = nimError.response?.status || nimError.code || nimError.message;
+        console.warn(`[FAILOVER] NIM failed (${reason}); routing to Groq (${GROQ_FALLBACK_MODEL})`);
 
+        const groqRequest = {
+          model: GROQ_FALLBACK_MODEL,
+          messages,
+          temperature: safeTemp,
+          max_tokens: Math.min(max_tokens ?? DEFAULT_MAX_TOKENS, GROQ_MAX_TOKENS),
+          stream: isStream
+        };
+
+        const groqResponse = await axios.post(`${GROQ_API_BASE}/chat/completions`, groqRequest, {
+          headers: {
+            'Authorization': `Bearer ${GROQ_API_KEY}`,
+            'Content-Type': 'application/json'
+          },
+          responseType: isStream ? 'stream' : 'json',
+          timeout: 120000
+        });
+
+        console.log(`[PROVIDER USED] groq-fallback (${GROQ_FALLBACK_MODEL})`);
+        return handleProviderResponse(groqResponse, model, isStream, res);
+      }
+
+      throw nimError;
+    }
   } catch (error) {
     let errorDetail = error.message;
     if (error.response?.data && typeof error.response.data.on === 'function') {
@@ -192,7 +192,9 @@ app.post('/v1/chat/completions', async (req, res) => {
           });
           error.response.data.on('error', () => resolve(error.message));
         });
-      } catch { errorDetail = error.message; }
+      } catch {
+        errorDetail = error.message;
+      }
     } else if (error.response?.data) {
       errorDetail = error.response.data;
     }
@@ -213,7 +215,7 @@ app.post('/v1/chat/completions', async (req, res) => {
   }
 });
 
-// Shared response handler for both Cloudflare-direct and NIM responses (stream + non-stream)
+// Shared response handler for NIM and Groq responses (stream + non-stream)
 function handleProviderResponse(response, model, stream, res) {
   if (stream) {
     res.setHeader('Content-Type', 'text/event-stream');
@@ -231,7 +233,7 @@ function handleProviderResponse(response, model, stream, res) {
       lines.forEach(line => {
         if (line.startsWith('data: ')) {
           if (line.includes('[DONE]')) {
-            res.write(line + '\n');
+            res.write(line + '\n\n');
             return;
           }
           try {
@@ -317,5 +319,5 @@ app.use((req, res) => {
 app.listen(PORT, () => {
   console.log(`OpenAI to NVIDIA NIM Proxy running on port ${PORT}`);
   console.log(`Health check: http://localhost:${PORT}/health`);
-  console.log(`Cloudflare direct models: ${Object.keys(CLOUDFLARE_DIRECT_MODELS).join(', ')}`);
+  console.log(`Groq fallback: ${GROQ_API_KEY ? `enabled (${GROQ_FALLBACK_MODEL})` : 'disabled (set GROQ_API_KEY to enable)'}`);
 });
