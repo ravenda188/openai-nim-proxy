@@ -171,7 +171,7 @@ app.post('/v1/chat/completions', async (req, res) => {
             'Content-Type': 'application/json'
           },
           responseType: isStream ? 'stream' : 'json',
-          timeout: 120000
+          timeout: 6000
         });
 
         console.log(`[PROVIDER USED] groq-fallback (${GROQ_FALLBACK_MODEL})`);
